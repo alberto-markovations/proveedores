@@ -1,0 +1,127 @@
+# Local environment: SQL Server, Azurite (Azure Blob emulator), the four .NET services and the portal.
+#   cp .env.example .env
+#   docker compose up --build
+# Portal: http://localhost:8080   Gateway: http://localhost:5000
+name: proveedores
+
+x-service-env: &service-env
+  ASPNETCORE_ENVIRONMENT: Production
+  ConnectionStrings__PortalDb: "Server=sqlserver,1433;Database=Proveedores;User Id=sa;Password=${SQL_SA_PASSWORD};TrustServerCertificate=True"
+  Jwt__SigningKey: ${JWT_SIGNING_KEY}
+  Database__MigrateOnStartup: "true"
+
+services:
+  sqlserver:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_SA_PASSWORD: ${SQL_SA_PASSWORD}
+    ports:
+      - "1433:1433"
+    volumes:
+      - sqldata:/var/opt/mssql
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -Q 'SELECT 1' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  # Creates the shared database once, so the services don't race to create it.
+  # Each service then migrates only its own schema (identity, providers, documents).
+  db-init:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    depends_on:
+      sqlserver:
+        condition: service_healthy
+    environment:
+      SA_PASSWORD: ${SQL_SA_PASSWORD}
+    entrypoint:
+      - /bin/sh
+      - -c
+      - /opt/mssql-tools18/bin/sqlcmd -C -S sqlserver -U sa -P "$$SA_PASSWORD" -Q "IF DB_ID('Proveedores') IS NULL CREATE DATABASE Proveedores"
+    restart: "no"
+
+  azurite:
+    image: mcr.microsoft.com/azure-storage/azurite
+    command: azurite-blob --blobHost 0.0.0.0 --blobPort 10000 --loose
+    ports:
+      - "10000:10000"
+    volumes:
+      - blobdata:/data
+
+  identity:
+    build:
+      context: .
+      dockerfile: src/Dockerfile
+      args:
+        PROJECT: src/Services/Identity/Identity.Api/Identity.Api.csproj
+        ASSEMBLY: Identity.Api
+    environment:
+      <<: *service-env
+      Seed__SuperUser__Email: ${SUPERUSER_EMAIL}
+      Seed__SuperUser__Password: ${SUPERUSER_PASSWORD}
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+
+  providers:
+    build:
+      context: .
+      dockerfile: src/Dockerfile
+      args:
+        PROJECT: src/Services/Providers/Providers.Api/Providers.Api.csproj
+        ASSEMBLY: Providers.Api
+    environment:
+      <<: *service-env
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+
+  documents:
+    build:
+      context: .
+      dockerfile: src/Dockerfile
+      args:
+        PROJECT: src/Services/Documents/Documents.Api/Documents.Api.csproj
+        ASSEMBLY: Documents.Api
+    environment:
+      <<: *service-env
+      # Azurite's well-known development account (public, not a secret).
+      BlobStorage__ConnectionString: "DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://azurite:10000/devstoreaccount1;"
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+      azurite:
+        condition: service_started
+
+  gateway:
+    build:
+      context: .
+      dockerfile: src/Dockerfile
+      args:
+        PROJECT: src/Gateway/Gateway.Api/Gateway.Api.csproj
+        ASSEMBLY: Gateway.Api
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      ReverseProxy__Clusters__identity__Destinations__d1__Address: http://identity:8080
+      ReverseProxy__Clusters__providers__Destinations__d1__Address: http://providers:8080
+      ReverseProxy__Clusters__documents__Destinations__d1__Address: http://documents:8080
+    ports:
+      - "5000:8080"
+    depends_on:
+      - identity
+      - providers
+      - documents
+
+  web:
+    build:
+      context: web/portal
+    ports:
+      - "8080:80"
+    depends_on:
+      - gateway
+
+volumes:
+  sqldata:
+  blobdata:
